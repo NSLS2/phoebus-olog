@@ -19,16 +19,24 @@ import org.springframework.boot.autoconfigure.condition.ConditionalOnClass;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import reactor.core.publisher.Mono;
+import reactor.core.scheduler.Schedulers;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
 
 /**
  * Adapts the Azure OpenAI SDK to API gateways (e.g. Azure API Management) that do not expose the
- * standard Azure OpenAI URL layout or key header. Both adaptations are opt-in; with the properties
+ * standard Azure OpenAI URL layout or key header. Every adaptation is opt-in; with the properties
  * left blank the SDK talks to the endpoint unchanged.
  * <ul>
  *   <li>{@code olog.ai.azure.gateway.strip-path-prefix}: removed from the start of the request path,
  *       e.g. {@code /openai} turns {@code /openai/deployments/...} into {@code /deployments/...}</li>
  *   <li>{@code olog.ai.azure.gateway.api-key-header}: header to send the key in instead of the SDK's
  *       {@code api-key}, e.g. {@code x-api-key}</li>
+ *   <li>{@code olog.ai.azure.gateway.bearer-token-file}: a file holding an access token
+ *       (e.g. Microsoft Entra ID) that another process keeps current. It is sent as
+ *       {@code Authorization: Bearer} on every request, in addition to the key. If the gateway
+ *       answers 401, the file is read again and the request is sent once more.</li>
  * </ul>
  */
 @Configuration
@@ -40,14 +48,23 @@ public class AzureOpenAiGatewayConfig {
     @Bean
     public AzureOpenAIClientBuilderCustomizer azureOpenAiGatewayCustomizer(
             @Value("${olog.ai.azure.gateway.strip-path-prefix:}") String stripPathPrefix,
-            @Value("${olog.ai.azure.gateway.api-key-header:}") String apiKeyHeader) {
+            @Value("${olog.ai.azure.gateway.api-key-header:}") String apiKeyHeader,
+            @Value("${olog.ai.azure.gateway.bearer-token-file:}") String bearerTokenFile) {
         return (OpenAIClientBuilder builder) -> {
-            GatewayCompatibilityPolicy policy = new GatewayCompatibilityPolicy(stripPathPrefix, apiKeyHeader);
+            GatewayCompatibilityPolicy policy =
+                    new GatewayCompatibilityPolicy(stripPathPrefix, apiKeyHeader, bearerTokenFile);
             if (policy.isNoOp()) {
                 return;
             }
-            logger.info("Azure OpenAI gateway adaptation enabled: strip-path-prefix='{}', api-key-header='{}'",
-                    policy.pathPrefix, policy.apiKeyHeader == null ? "" : policy.apiKeyHeader);
+            logger.info("Azure OpenAI gateway adaptation enabled: strip-path-prefix='{}', api-key-header='{}', "
+                            + "bearer-token-file='{}'",
+                    policy.pathPrefix, policy.apiKeyHeader == null ? "" : policy.apiKeyHeader,
+                    policy.bearerToken == null ? "" : policy.bearerToken.path());
+            if (policy.bearerToken != null && !Files.isReadable(policy.bearerToken.path())) {
+                // not fatal: the process that writes it may not have run yet, each request reads it again
+                logger.warn("The AI gateway token file {} is not readable yet, AI requests fail until it is",
+                        policy.bearerToken.path());
+            }
             builder.addPolicy(policy);
         };
     }
@@ -55,11 +72,23 @@ public class AzureOpenAiGatewayConfig {
     static final class GatewayCompatibilityPolicy implements HttpPipelinePolicy {
 
         private static final HttpHeaderName SDK_API_KEY_HEADER = HttpHeaderName.fromString("api-key");
+        private static final int UNAUTHORIZED = 401;
 
         private final String pathPrefix;
         private final HttpHeaderName apiKeyHeader;
+        private final BearerTokenFile bearerToken;
 
         GatewayCompatibilityPolicy(String stripPathPrefix, String apiKeyHeader) {
+            this(stripPathPrefix, apiKeyHeader, "");
+        }
+
+        GatewayCompatibilityPolicy(String stripPathPrefix, String apiKeyHeader, String bearerTokenFile) {
+            this(stripPathPrefix, apiKeyHeader, bearerTokenFile == null || bearerTokenFile.isBlank()
+                    ? null
+                    : new BearerTokenFile(Path.of(bearerTokenFile.strip())));
+        }
+
+        GatewayCompatibilityPolicy(String stripPathPrefix, String apiKeyHeader, BearerTokenFile bearerToken) {
             String prefix = stripPathPrefix == null ? "" : stripPathPrefix.strip();
             while (prefix.endsWith("/")) {
                 prefix = prefix.substring(0, prefix.length() - 1);
@@ -72,10 +101,11 @@ public class AzureOpenAiGatewayConfig {
             this.apiKeyHeader = header.isEmpty() || header.equalsIgnoreCase(SDK_API_KEY_HEADER.getCaseInsensitiveName())
                     ? null
                     : HttpHeaderName.fromString(header);
+            this.bearerToken = bearerToken;
         }
 
         boolean isNoOp() {
-            return pathPrefix.isEmpty() && apiKeyHeader == null;
+            return pathPrefix.isEmpty() && apiKeyHeader == null && bearerToken == null;
         }
 
         // PER_RETRY places this after the SDK's KeyCredentialPolicy, so the api-key header is already set
@@ -98,14 +128,55 @@ public class AzureOpenAiGatewayConfig {
          * @return a {@link Mono} emitting the HTTP response from the downstream pipeline
          */
         public Mono<HttpResponse> process(HttpPipelineCallContext context, HttpPipelineNextPolicy next) {
-            adapt(context.getHttpRequest());
-            return next.process();
+            HttpRequest request = context.getHttpRequest();
+            adapt(request);
+            if (bearerToken == null) {
+                return next.process();
+            }
+            // reading the file can wait briefly (an empty file is read again), so not on an event loop
+            return Mono.fromCallable(bearerToken::get)
+                    .subscribeOn(Schedulers.boundedElastic())
+                    .flatMap(token -> {
+                        setBearer(request, token);
+                        return next.clone().process();
+                    })
+                    .flatMap(response -> {
+                        if (response.getStatusCode() != UNAUTHORIZED) {
+                            return Mono.just(response);
+                        }
+                        response.close();
+                        logger.warn("The AI gateway answered 401 (subscription key or token refused), "
+                                + "reading the token again and retrying once");
+                        return Mono.fromCallable(bearerToken::refresh)
+                                .subscribeOn(Schedulers.boundedElastic())
+                                .flatMap(token -> {
+                                    setBearer(request, token);
+                                    return next.clone().process();
+                                });
+                    });
         }
 
         @Override
         public HttpResponse processSync(HttpPipelineCallContext context, HttpPipelineNextSyncPolicy next) {
-            adapt(context.getHttpRequest());
-            return next.processSync();
+            HttpRequest request = context.getHttpRequest();
+            adapt(request);
+            if (bearerToken == null) {
+                return next.processSync();
+            }
+            setBearer(request, bearerToken.get());
+            HttpResponse response = next.clone().processSync();
+            if (response.getStatusCode() != UNAUTHORIZED) {
+                return response;
+            }
+            response.close();
+            logger.warn("The AI gateway answered 401 (subscription key or token refused); "
+                    + "reading the token again and retrying once");
+            setBearer(request, bearerToken.refresh());
+            return next.clone().processSync();
+        }
+
+        private static void setBearer(HttpRequest request, String token) {
+            request.getHeaders().set(HttpHeaderName.AUTHORIZATION, "Bearer " + token);
         }
 
         /**
