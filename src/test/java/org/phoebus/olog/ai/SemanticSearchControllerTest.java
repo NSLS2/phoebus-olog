@@ -1,7 +1,12 @@
 package org.phoebus.olog.ai;
 
+import ch.qos.logback.classic.Level;
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
@@ -12,6 +17,8 @@ import java.time.Clock;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -78,6 +85,49 @@ class SemanticSearchControllerTest {
 
         verify(service, times(1)).analyze(any());
         verify(service, never()).search(any());
+    }
+
+    @Test
+    void theSameUserInAnotherCaseSharesTheLimit() throws Exception {
+        mvc.perform(search("alice")).andExpect(status().isOk());
+
+        mvc.perform(search("ALICE")).andExpect(status().isTooManyRequests());
+
+        verify(service, times(1)).search(any());
+    }
+
+    @Test
+    void logsTheUserInLowerCaseAndEveryRequestValueOnOneLine() throws Exception {
+        Logger controllerLog = (Logger) LoggerFactory.getLogger(SemanticSearchController.class);
+        Level level = controllerLog.getLevel();
+        ListAppender<ILoggingEvent> logged = new ListAppender<>();
+        logged.start();
+        controllerLog.setLevel(Level.INFO);
+        controllerLog.addAppender(logged);
+        try {
+            mvc.perform(post("/Olog/ai/search/semantic").principal(signedIn("Alice"))
+                    .contentType(MediaType.APPLICATION_JSON)
+                    .content("{\"query\":\"q\\n[SEARCH] user=bob query: x\","
+                            + "\"logbooks\":[\"ops\\u2028[SEARCH] user=bob query: y\"],"
+                            + "\"tags\":[\"alarm\\r\\n[SEARCH] user=bob query: z\"]}"))
+                    .andExpect(status().isOk());
+        } finally {
+            controllerLog.detachAppender(logged);
+            controllerLog.setLevel(level);
+        }
+
+        assertEquals(3, logged.list.size());
+        for (ILoggingEvent event : logged.list) {
+            String line = event.getFormattedMessage();
+            assertTrue(line.startsWith("[SEARCH] user=alice "), line);
+            assertFalse(line.matches("(?s).*[\\p{Cc}\\p{Zl}\\p{Zp}].*"), line);
+        }
+        assertTrue(logged.list.get(1).getFormattedMessage().contains("logbooks=[ops_[SEARCH] user=bob query: y]"));
+    }
+
+    @Test
+    void unicodeLineSeparatorsAreReplacedInTheLog() {
+        assertEquals("a_b_c_d", SemanticSearchController.loggable("a\u0085b\u2028c\u2029d"));
     }
 
     @Test

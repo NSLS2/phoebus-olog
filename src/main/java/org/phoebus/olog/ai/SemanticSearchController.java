@@ -8,6 +8,9 @@ import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
+import java.util.Locale;
+import java.util.regex.Pattern;
+
 /**
  * AI search and analysis. Every Olog user reaches the AI gateway with the one identity of the
  * service, so each request is logged with the signed-in user, and counted against that user's
@@ -19,6 +22,8 @@ public class SemanticSearchController {
 
     private static final Logger logger = LoggerFactory.getLogger(SemanticSearchController.class);
     private static final int LOGGED_QUERY_LENGTH = 500;
+    /** Control characters and the Unicode line and paragraph separators (U+0085, U+2028, U+2029 included). */
+    private static final Pattern LINE_BREAKING = Pattern.compile("[\\p{Cc}\\p{Zl}\\p{Zp}]");
 
     private final SemanticSearchService searchService;
     private final AiRateLimiter rateLimiter;
@@ -36,7 +41,7 @@ public class SemanticSearchController {
         long start = System.currentTimeMillis();
         logger.info("[SEARCH] user={} query: {}", user, loggable(request.getQuery()));
         logger.info("[SEARCH] user={} UI filters: logbooks={}, tags={}, dateRange={} to {}",
-            user, request.getLogbooks(), request.getTags(),
+            user, loggable(String.valueOf(request.getLogbooks())), loggable(String.valueOf(request.getTags())),
             request.getCreatedDateFrom() != null ? request.getCreatedDateFrom() : "any",
             request.getCreatedDateTo() != null ? request.getCreatedDateTo() : "any");
 
@@ -84,20 +89,27 @@ public class SemanticSearchController {
         }
     }
 
+    /**
+     * The signed-in user, in lower case. The session keeps the name as it was typed at login and
+     * the directory ignores case, so without this "alice" and "Alice" would be two users in the
+     * log and have two rate limits.
+     */
     private static String userName(Authentication authentication) {
-        return authentication != null && authentication.getName() != null ? authentication.getName() : "anonymous";
+        return authentication != null && authentication.getName() != null
+                ? authentication.getName().toLowerCase(Locale.ROOT)
+                : "anonymous";
     }
 
     /**
-     * The question as it may go into the log: on one line, with control characters replaced, so
-     * that a question cannot add lines that look like another user's request, and cut to a
-     * reasonable length.
+     * Text from a request as it may go into the log: on one line, with control characters and
+     * Unicode line separators replaced, so that it cannot add lines that look like another user's
+     * request, and cut to a reasonable length.
      */
     static String loggable(String query) {
         if (query == null) {
             return "null";
         }
-        String oneLine = query.replaceAll("\\p{Cntrl}", "_");
+        String oneLine = LINE_BREAKING.matcher(query).replaceAll("_");
         return oneLine.length() > LOGGED_QUERY_LENGTH
                 ? oneLine.substring(0, LOGGED_QUERY_LENGTH) + "... (" + oneLine.length() + " characters)"
                 : oneLine;

@@ -63,10 +63,12 @@ public class AiRateLimiter {
         if (limit <= 0) {
             return;
         }
-        long now = clock.millis();
-        long windowStart = now - WINDOW.toMillis();
         Deque<Long> times = recent.computeIfAbsent(action + "\u0000" + user, k -> new ArrayDeque<>());
         synchronized (times) {
+            // read under the lock: requests of one user are then stored in time order, which the
+            // expiry below relies on (it only looks at the oldest entry)
+            long now = clock.millis();
+            long windowStart = now - WINDOW.toMillis();
             while (!times.isEmpty() && times.peekFirst() <= windowStart) {
                 times.pollFirst();
             }
