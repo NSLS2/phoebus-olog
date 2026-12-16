@@ -22,6 +22,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import com.mongodb.client.gridfs.GridFSBucket;
 import org.mockito.Mockito;
 import org.phoebus.olog.security.WebSecurityConfig;
+import org.springframework.ai.chat.client.ChatClient;
+import org.springframework.ai.vectorstore.elasticsearch.ElasticsearchVectorStore;
 import org.springframework.boot.autoconfigure.h2.H2ConsoleProperties;
 import org.springframework.boot.test.context.TestConfiguration;
 import org.springframework.context.annotation.Bean;
@@ -128,5 +130,19 @@ public class ResourcesTestConfig {
     @Bean
     public AttachmentsUploadUtil attachmentsUploadUtil() {
         return new AttachmentsUploadUtil();
+    }
+
+    // The AI search services (org.phoebus.olog.ai) are part of every application context. They
+    // need the vector store, which only exists with a running Elasticsearch, and a chat client
+    // builder, which Spring AI only provides when its auto-configuration runs.
+
+    @Bean
+    public ElasticsearchVectorStore elasticsearchVectorStore() {
+        return Mockito.mock(ElasticsearchVectorStore.class);
+    }
+
+    @Bean
+    public ChatClient.Builder chatClientBuilder() {
+        return Mockito.mock(ChatClient.Builder.class);
     }
 }
