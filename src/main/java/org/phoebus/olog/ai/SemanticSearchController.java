@@ -42,14 +42,14 @@ public class SemanticSearchController {
         logger.info("[SEARCH] user={} query: {}", user, loggable(request.getQuery()));
         logger.info("[SEARCH] user={} UI filters: logbooks={}, tags={}, dateRange={} to {}",
             user, loggable(String.valueOf(request.getLogbooks())), loggable(String.valueOf(request.getTags())),
-            request.getCreatedDateFrom() != null ? request.getCreatedDateFrom() : "any",
-            request.getCreatedDateTo() != null ? request.getCreatedDateTo() : "any");
+            request.getCreatedDateFrom() != null ? loggable(request.getCreatedDateFrom()) : "any",
+            request.getCreatedDateTo() != null ? loggable(request.getCreatedDateTo()) : "any");
 
         SimpleSearchResponse response;
         try {
             response = searchService.search(request);
         } catch (RuntimeException e) {
-            logger.warn("[SEARCH] user={} failed after {}s: {}", user, seconds(start), e.getMessage());
+            logger.warn("[SEARCH] user={} failed after {}s: {}", user, seconds(start), loggable(e.getMessage()));
             throw e;
         }
 
@@ -71,7 +71,7 @@ public class SemanticSearchController {
         try {
             response = searchService.analyze(request);
         } catch (RuntimeException e) {
-            logger.warn("[ANALYSIS] user={} failed after {}s: {}", user, seconds(start), e.getMessage());
+            logger.warn("[ANALYSIS] user={} failed after {}s: {}", user, seconds(start), loggable(e.getMessage()));
             throw e;
         }
 
